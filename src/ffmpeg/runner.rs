@@ -1,11 +1,11 @@
+use crate::ffmpeg::encoder::{Codec, VideoEncoder};
 use anyhow::{Context, Result};
-use indicatif::{ProgressBar, ProgressStyle};
 use std::{
     fs,
     io::{BufRead, BufReader},
     path::Path,
     process::{Command, Stdio},
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub fn publish_candidate(candidate: &Path, output: &Path, target_bytes: u64) -> Result<u64> {
@@ -23,6 +23,24 @@ pub fn publish_candidate(candidate: &Path, output: &Path, target_bytes: u64) -> 
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(crate::error::AppError::OutputExists(output.display().to_string()).into());
+        }
+        // FUSE storage (Android shared storage) and some sandboxes reject hard
+        // links. The candidate lives in a temp dir next to the output, so an
+        // atomic rename is equivalent, minus the kernel-level no-clobber check.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            if output.exists() {
+                return Err(
+                    crate::error::AppError::OutputExists(output.display().to_string()).into(),
+                );
+            }
+            fs::rename(candidate, output).with_context(|| {
+                format!("could not safely publish output to {}", output.display())
+            })?;
         }
         Err(e) => {
             return Err(e).with_context(|| {
@@ -48,16 +66,56 @@ pub fn publish_candidate(candidate: &Path, output: &Path, target_bytes: u64) -> 
 }
 
 pub struct CandidateRun {
-    pub crf: u8,
+    pub codec: Codec,
+    pub encoder: VideoEncoder,
+    pub quality: u8,
+    pub video_bitrate: u64,
     pub audio_bitrate: u64,
     pub duration: f64,
     pub attempt: usize,
     pub max_attempts: usize,
     pub verbose: bool,
+    pub scale: Option<(u32, u32)>,
+    pub range: Option<(f64, f64)>,
 }
 
-pub fn execute_candidate(input: &Path, output: &Path, run: &CandidateRun) -> Result<u64> {
-    let args = crate::planner::compression::arguments(input, output, run.crf, run.audio_bitrate);
+/// Live encode metrics parsed from FFmpeg's `-progress` stream.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EncodeProgress {
+    pub fraction: f64,
+    pub fps: Option<f32>,
+    pub speed: Option<f64>,
+    pub encoded_seconds: f64,
+    pub elapsed_seconds: f64,
+    pub remaining_seconds: Option<f64>,
+}
+
+pub fn execute_candidate(
+    input: &Path,
+    output: &Path,
+    run: &CandidateRun,
+    cancel: &AtomicBool,
+    pause: &AtomicBool,
+    on_progress: &mut dyn FnMut(EncodeProgress),
+) -> Result<u64> {
+    #[cfg(not(unix))]
+    let _ = pause;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(crate::error::AppError::Cancelled.into());
+    }
+    let mut args = crate::planner::compression::arguments(
+        input,
+        output,
+        run.codec,
+        run.encoder,
+        run.quality,
+        run.video_bitrate,
+        run.audio_bitrate,
+        run.scale,
+    );
+    if let Some((start, length)) = run.range {
+        crate::planner::compression::insert_sample_range(&mut args, start, length);
+    }
     let mut child = Command::new("ffmpeg")
         .args(&args)
         .stdout(Stdio::piped())
@@ -78,47 +136,109 @@ pub fn execute_candidate(input: &Path, output: &Path, run: &CandidateRun) -> Res
         .stdout
         .take()
         .context("could not read FFmpeg progress")?;
-    let pb = ProgressBar::new((run.duration * 1_000_000.0) as u64);
-    pb.set_style(
-        ProgressStyle::with_template("{msg} [{bar:28.cyan/blue}] {percent}% • ETA {eta}")?
-            .progress_chars("█░"),
-    );
-    pb.set_message(format!(
-        "Attempt {}/{} • CRF {}",
-        run.attempt, run.max_attempts, run.crf
-    ));
-    pb.enable_steady_tick(Duration::from_millis(100));
-    let progress_result: std::io::Result<()> =
-        BufReader::new(stdout).lines().try_for_each(|line| {
+    #[cfg(unix)]
+    let pid = child.id();
+    let progress_duration = run.range.map_or(run.duration, |(_, length)| length);
+    let total_us = (progress_duration * 1_000_000.0).max(1.0);
+    let started = std::time::Instant::now();
+    let mut progress = EncodeProgress::default();
+    let done = AtomicBool::new(false);
+    let progress_result: std::io::Result<()> = std::thread::scope(|scope| {
+        #[cfg(unix)]
+        scope.spawn(|| monitor_encode(pid, cancel, pause, &done));
+        let result = BufReader::new(stdout).lines().try_for_each(|line| {
             let line = line?;
-            if let Some(value) = line
-                .strip_prefix("out_time_us=")
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                pb.set_position(value.min(pb.length().unwrap_or(value)));
+            if let Some(value) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = value.parse::<u64>() {
+                    progress.encoded_seconds = us as f64 / 1_000_000.0;
+                    progress.fraction = (us as f64 / total_us).clamp(0.0, 1.0);
+                }
+            } else if let Some(value) = line.strip_prefix("fps=") {
+                progress.fps = value.trim().parse::<f32>().ok().filter(|fps| *fps > 0.0);
+            } else if let Some(value) = line.strip_prefix("speed=") {
+                progress.speed = value
+                    .trim()
+                    .trim_end_matches('x')
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|speed| *speed > 0.01);
+            } else if line.starts_with("progress=") {
+                progress.elapsed_seconds = started.elapsed().as_secs_f64();
+                let remaining = (run.duration - progress.encoded_seconds).max(0.0);
+                progress.remaining_seconds = match progress.speed {
+                    Some(speed) => Some(remaining / speed),
+                    None if progress.fraction > 0.01 => Some(
+                        progress.elapsed_seconds * (1.0 - progress.fraction) / progress.fraction,
+                    ),
+                    None => None,
+                };
+                on_progress(progress);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "cancelled",
+                    ));
+                }
             }
             Ok(())
         });
+        done.store(true, Ordering::Relaxed);
+        result
+    });
     if let Err(error) = progress_result {
-        pb.abandon_with_message("Could not read FFmpeg progress");
         let _ = child.kill();
         let _ = child.wait();
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::error::AppError::Cancelled.into());
+        }
         return Err(error).context("could not read FFmpeg progress; stopped the current encode");
     }
     let status = child.wait()?;
     if !status.success() {
-        pb.abandon_with_message("FFmpeg failed");
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::error::AppError::Cancelled.into());
+        }
         anyhow::bail!(
-            "FFmpeg failed on attempt {}/{} (CRF {}). Run again with --verbose to see diagnostics.",
+            "FFmpeg failed on attempt {}/{} ({}). Run again with --verbose to see diagnostics.",
             run.attempt,
             run.max_attempts,
-            run.crf
+            run.encoder.quality_label(run.quality)
         );
     }
-    pb.finish_and_clear();
-    Ok(std::fs::metadata(output)
+    Ok(fs::metadata(output)
         .with_context(|| format!("FFmpeg did not create {}", output.display()))?
         .len())
+}
+
+#[cfg(unix)]
+fn monitor_encode(pid: u32, cancel: &AtomicBool, pause: &AtomicBool, done: &AtomicBool) {
+    let mut stopped = false;
+    while !done.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
+            if stopped {
+                signal(pid, libc::SIGCONT);
+            }
+            return;
+        }
+        let paused = pause.load(Ordering::Relaxed);
+        if paused != stopped {
+            signal(pid, if paused { libc::SIGSTOP } else { libc::SIGCONT });
+            stopped = paused;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if stopped {
+        signal(pid, libc::SIGCONT);
+    }
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, signal: libc::c_int) {
+    // SAFETY: the child is only reaped by the thread reading its progress, and
+    // the monitor is joined before that wait finishes, so the pid is still ours.
+    unsafe {
+        libc::kill(pid as libc::pid_t, signal);
+    }
 }
 
 #[cfg(test)]

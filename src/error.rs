@@ -16,4 +16,18 @@ pub enum AppError {
     OutputExists(String),
     #[error("could not analyze this media file: {0}")]
     Unsupported(String),
+    #[error(
+        "{0} is not available in this FFmpeg build. Try --codec h264, or --encoder auto to pick an available hardware encoder for this codec."
+    )]
+    EncoderUnavailable(String),
+    #[error(
+        "{encoder} could not encode this input ({details}). Try --encoder software or --codec h264."
+    )]
+    EncoderFailed { encoder: String, details: String },
+    #[error(
+        "no usable video encoder was found in this FFmpeg build. Install FFmpeg with libx264/libx265 or a supported hardware encoder, or try --codec h264."
+    )]
+    NoEncoder,
+    #[error("cancelled")]
+    Cancelled,
 }

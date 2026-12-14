@@ -16,10 +16,10 @@ fp compress video.mp4 --size 25mb
 
 ## Example
 
-A real run on a 1080p, 4:57 video:
+A real run on a 1080p, 4:57 video (forced to the software encoder for maximum quality per byte):
 
 ```
-$ fp compress without-me.mp4 --size 25mb
+$ fp compress without-me.mp4 --size 25mb --encoder software
 Analyzing video...
 
 Input:      without-me.mp4
@@ -96,36 +96,118 @@ The crate is called `ffrp`; it installs the `fp` command.
 ```
 fp compress video.mp4                      # interactive: asks for size and output name
 fp compress video.mp4 --size 25mb          # skip the size prompt
+fp compress video.mp4 --size 50%           # 50% of the input size
 fp compress video.mp4 --size 25mb -o out.mp4
-fp compress video.mp4 --size 25mb --dry-run
+fp compress a.mp4 b.mp4 --size 25mb        # batch: one output per input
+fp compress a.mp4 b.mp4 --size 25mb -o compressed/
+fp gui                                     # native batch GUI
 ```
 
 | Option | What it does |
 | --- | --- |
-| `--size SIZE` | Maximum output size. Omit it to get the interactive prompt (presets: 10, 25, 50, 100 MB, or custom). |
-| `-o`, `--output` | Output path. Default: `<input-name>-compressed.<ext>` next to the input. |
+| `--size SIZE` | Maximum output size: bytes (`25mb`, `1gb`) or a percentage of each input (`50%`). Omit it to get the interactive prompt (presets: 50% (default), 10, 25, 50, 100 MB, or custom). |
+| `-o`, `--output` | Output path. For multiple inputs this must be a directory. Default: `<input-name>-compressed.<ext>` next to each input. |
 | `--force` | Compress even if the input is already under the limit. |
 | `--dry-run` | Show the plan and the FFmpeg command without encoding or writing anything. |
 | `-v`, `--verbose` | Show FFmpeg diagnostics on stderr while encoding. |
+| `--codec` | Output codec: `hevc` (default) or `h264`. Falls back to `h264` if no HEVC encoder is available. |
+| `--downscale HEIGHT` | Downscale to fit within a 16:9 box of `HEIGHT` (for example `1080p` or `720p`). Never upscales. |
+| `--encoder` | `auto` (default), `software`, `videotoolbox`, `nvenc`, `qsv`, `amf`, or `vaapi`. |
 
 **Sizes** accept decimals and these units, case-insensitive: `B`, `KB`, `MB`, `GB`, and `KiB`, `MiB`, `GiB`. Examples: `25mb`, `1.5 GB`, `500 KiB`, `8000000B`.
 
 **Safety:** existing output files are never overwritten, and an oversized result is never published.
 
+### Hardware encoding
+
+Hardware encoders are much faster but generally need more bits for the same visual quality. `fp` uses `--encoder auto` by default: it picks a usable hardware encoder when one is available and otherwise falls back to software. Force software when you want maximum quality per byte:
+
+```
+fp compress video.mp4 --size 25mb
+fp compress video.mp4 --size 25mb --codec h264
+fp compress video.mp4 --size 25mb --encoder software
+fp compress video.mp4 --size 25mb --encoder videotoolbox
+```
+
+`--encoder auto` detects a usable encoder and probes it with a one-frame encode before using it (skipped with `--dry-run`):
+
+| Platform | Preference order |
+| --- | --- |
+| macOS | VideoToolbox |
+| Windows | NVENC, QSV, AMF |
+| Linux | NVENC, QSV, VA-API, AMF |
+
+If no hardware encoder works, `auto` falls back to software. Naming a hardware encoder explicitly fails instead of switching to another hardware family; the only automatic codec fallback is HEVC to H.264.
+
+HEVC (`libx265` or a hardware HEVC encoder) is the default codec. It usually produces smaller files at the same quality, but players and upload targets support it less consistently than H.264. If no HEVC encoder is available, `fp` prints a notice and falls back to H.264 automatically. Pass `--codec h264` when compatibility matters. HEVC output is tagged `hvc1` so QuickTime and Apple devices accept it.
+
+Hardware encoders have a higher minimum bitrate than software encoders. If a very small target fails, retry with `--encoder software`.
+
+### Downscaling
+
+Use `--downscale` to shrink oversized video before encoding. It fits the picture inside a 16:9 box whose short side is the requested value (1920x1080 landscape, 1080x1920 portrait), preserving aspect ratio, and never upscales:
+
+```
+fp compress 4k-video.mp4 --size 25mb --downscale 1080p
+fp compress 4k-video.mp4 --size 25mb --downscale 720p
+```
+
+`--downscale 1080p` maps 3840x2160 to 1920x1080, a vertical 2160x3840 to 1080x1920, and leaves 1280x720 or 1080x1920 inputs untouched. Ultrawide and DCI 4K sources fit inside the 1920x1080 landscape box, portrait sources fit inside 1080x1920, and dimensions are rounded to even numbers for 4:2:0 encoding. Downscaling still runs when the input already fits the size limit. HEVC-to-H.264 fallback still applies.
+
+### Batch mode
+
+Pass multiple files to `compress` to process them with one set of settings:
+
+```
+fp compress video-1.mp4 video-2.mp4 video-3.mp4 --size 25mb
+fp compress *.mp4 --size 25mb --downscale 1080p -o compressed/
+```
+
+- All files share the target size, codec, encoder, downscale, and force settings.
+- With multiple inputs, `-o/--output` must be a directory; it is created when missing.
+- Default outputs are written next to their inputs.
+- A failure on one file does not stop the rest. Each error is printed, the batch prints a summary, and the command exits nonzero if anything failed.
+- `--dry-run` prints a plan per file without encoding.
+
+## GUI
+
+`fp gui` opens a native batch window built with egui:
+
+```
+fp gui
+fp gui video-1.mp4 video-2.mp4
+fp gui --size 25mb --start video-1.mp4 video-2.mp4
+```
+
+- Native desktop window; no browser or local server.
+- Queue files with the native file picker, drag and drop, or by passing them on the command line.
+- Per-file status, progress, source codec/bitrate/resolution, encoder, output path, and an optional per-file target size; source info is probed as soon as files are queued; cancel a running batch.
+- Size (with a percentage slider and a live estimated output video bitrate), codec, encoder, downscale, output folder, and force are available in the window.
+- Frame preview per queued file: scrub to a position and see the source frame rendered in a matching landscape or portrait box, with throttled background extraction.
+- Trim range per queued file (its own **Trim** button, preview only): seek with a frame preview, set the start and end from the current position, and constrain the preview position and sample encode to that section without changing the compression job.
+- Encode a sample of 1–30 seconds (default 3) with the current codec, encoder, downscale, and target settings; the sample clip opens in your default player (for example VLC).
+- `--size` sets the initial maximum size (bytes or a percentage) and `--start` begins immediately with the other initial settings.
+- Uses the same compression pipeline as the CLI, so size limits and safety guarantees are identical.
+
 ## How it works
 
-The size you give is a **maximum**, not an exact target. `fp` reads the input with `ffprobe`, picks an initial quality (CRF) from the duration and target size, then runs a bounded set of test encodes and measures each result. It keeps the best candidate that fits.
+The size you give is a **maximum**, not an exact target. `fp` reads the input with `ffprobe`, picks an initial quality from the duration and target size, then runs a bounded set of test encodes and measures each result. It keeps the best candidate that fits.
+
+A percentage like `50%` is applied to each input file's own size, so batch runs keep the same relative reduction per file.
 
 - It does **not** try every possible setting.
 - If no candidate fits, it fails instead of writing an oversized file.
 - Very aggressive limits (like 25 MB for a long 1080p video) can cause visible quality loss. `fp` warns you and lets you continue.
-- The CRF shown by `--dry-run` is only the starting guess; the measured encodes may choose a different one.
+- The quality shown by `--dry-run` is only the starting guess; the measured encodes may choose a different one. Software uses CRF; hardware encoders use their native quality control (CQ, ICQ, QP, or `q:v`).
 
 ## Limitations
 
 - Video compression only for now.
 - Needs `ffmpeg` and `ffprobe` installed.
 - The result is "best that fits", not a guaranteed exact size.
+- Hardware and HEVC support depend on the FFmpeg build, GPU, and drivers.
+- Hardware encoders trade quality per byte for speed and may not reach very small targets.
+- The GUI needs a desktop session; headless machines can use the CLI.
 
 ## Development
 

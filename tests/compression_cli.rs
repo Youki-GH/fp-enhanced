@@ -22,6 +22,18 @@ fn has_command(program: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+fn has_encoder(name: &str) -> bool {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.split_whitespace().nth(1) == Some(name))
+        })
+}
+
 fn fixtures() -> Option<&'static Fixtures> {
     FIXTURES
         .get_or_init(|| {
@@ -106,7 +118,7 @@ fn fixtures() -> Option<&'static Fixtures> {
 }
 
 fn invoke(input: &Path, target_bytes: u64, output: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tool"))
+    Command::new(env!("CARGO_BIN_EXE_fp"))
         .arg("compress")
         .arg(input)
         .arg("--size")
@@ -145,6 +157,46 @@ fn stream_types(path: &Path) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+fn video_codec(path: &Path) -> String {
+    let result = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("run ffprobe on compressed output");
+    assert!(result.status.success());
+    String::from_utf8_lossy(&result.stdout).trim().to_owned()
+}
+
+fn video_dimensions(path: &Path) -> (u32, u32) {
+    let result = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("run ffprobe on compressed output");
+    assert!(result.status.success());
+    let dimensions = String::from_utf8_lossy(&result.stdout);
+    let (width, height) = dimensions.trim().split_once(',').unwrap();
+    (width.parse().unwrap(), height.parse().unwrap())
 }
 
 fn test_directory() -> tempfile::TempDir {
@@ -191,7 +243,7 @@ fn normal_compression_succeeds_under_target() {
     let output = work.path().join("normal-input-compressed.mp4");
     let input_size = fs::metadata(&input).unwrap().len();
     let target = input_size * 9 / 10;
-    let result = Command::new(env!("CARGO_BIN_EXE_tool"))
+    let result = Command::new(env!("CARGO_BIN_EXE_fp"))
         .args(["compress"])
         .arg(&input)
         .arg("--size")
@@ -204,10 +256,41 @@ fn normal_compression_succeeds_under_target() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_output_fits(&output, target);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let expected_codec = if stderr.contains("falling back to H.264") {
+        "h264"
+    } else {
+        "hevc"
+    };
+    assert_eq!(video_codec(&output), expected_codec);
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(stdout.contains("Best candidate found under"));
     assert!(!stdout.contains("Maximum file size"));
     assert!(!stdout.contains("Output file (press Enter"));
+}
+
+#[test]
+fn percentage_target_compresses_under_input_share() {
+    let Some(media) = fixtures() else { return };
+    let work = test_directory();
+    let input = work.path().join("percentage-input.mp4");
+    fs::copy(&media.audio_video, &input).unwrap();
+    let output = work.path().join("percentage-input-compressed.mp4");
+    let input_size = fs::metadata(&input).unwrap().len();
+    let target = input_size * 9 / 10;
+    let result = Command::new(env!("CARGO_BIN_EXE_fp"))
+        .args(["compress"])
+        .arg(&input)
+        .arg("--size")
+        .arg("90%")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_output_fits(&output, target);
 }
 
 #[test]
@@ -298,7 +381,11 @@ fn failed_encoding_leaves_no_final_output_or_candidate_directory() {
     let fake_bin = work.path().join("bin");
     fs::create_dir(&fake_bin).unwrap();
     let fake_ffmpeg = fake_bin.join("ffmpeg");
-    fs::write(&fake_ffmpeg, "#!/bin/sh\nexit 17\n").unwrap();
+    fs::write(
+        &fake_ffmpeg,
+        "#!/bin/sh\nif [ \"$2\" = \"-encoders\" ]; then\n  echo ' V....D libx264              H.264'\n  exit 0\nfi\nexit 17\n",
+    )
+    .unwrap();
     let mut permissions = fs::metadata(&fake_ffmpeg).unwrap().permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&fake_ffmpeg, permissions).unwrap();
@@ -312,11 +399,13 @@ fn failed_encoding_leaves_no_final_output_or_candidate_directory() {
         paths.extend(env::split_paths(&path));
     }
     let path = env::join_paths(paths).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_tool"))
+    let result = Command::new(env!("CARGO_BIN_EXE_fp"))
         .args(["compress"])
         .arg(&media.audio_video)
         .arg("--size")
         .arg(format!("{target}B"))
+        .arg("--encoder")
+        .arg("software")
         .arg("-o")
         .arg(&output)
         .env("PATH", path)
@@ -329,18 +418,164 @@ fn failed_encoding_leaves_no_final_output_or_candidate_directory() {
 }
 
 #[test]
+fn batch_compression_continues_after_a_missing_input() {
+    let Some(media) = fixtures() else { return };
+    let work = test_directory();
+    let input_a = work.path().join("batch-a.mp4");
+    let input_b = work.path().join("batch-b.mp4");
+    fs::copy(&media.audio_video, &input_a).unwrap();
+    fs::copy(&media.audio_video, &input_b).unwrap();
+    let missing = work.path().join("missing.mp4");
+    let output_dir = work.path().join("compressed");
+    let target = fs::metadata(&input_a).unwrap().len() * 3 / 4;
+    let result = Command::new(env!("CARGO_BIN_EXE_fp"))
+        .args(["compress"])
+        .arg(&input_a)
+        .arg(&missing)
+        .arg(&input_b)
+        .arg("--size")
+        .arg(format!("{target}B"))
+        .args(["--codec", "h264", "--encoder", "software"])
+        .arg("-o")
+        .arg(&output_dir)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.contains("Summary: 2 compressed, 0 skipped, 1 failed"),
+        "{stdout}"
+    );
+    let output_a = output_dir.join("batch-a-compressed.mp4");
+    let output_b = output_dir.join("batch-b-compressed.mp4");
+    assert_output_fits(&output_a, target);
+    assert_output_fits(&output_b, target);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing.mp4"));
+}
+
+#[test]
+fn downscale_limits_output_dimensions() {
+    let Some(_media) = fixtures() else { return };
+    let work = test_directory();
+    let input = work.path().join("wide.mp4");
+    let generated = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=10:duration=1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "22",
+            "-an",
+            "-y",
+        ])
+        .arg(&input)
+        .output()
+        .expect("generate downscale fixture");
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let output = work.path().join("wide-downscaled.mp4");
+    let target = fs::metadata(&input).unwrap().len() * 2;
+    let result = Command::new(env!("CARGO_BIN_EXE_fp"))
+        .args(["compress"])
+        .arg(&input)
+        .arg("--size")
+        .arg(format!("{target}B"))
+        .args([
+            "--downscale",
+            "240p",
+            "--codec",
+            "h264",
+            "--encoder",
+            "software",
+        ])
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_output_fits(&output, target);
+    assert_eq!(video_dimensions(&output), (426, 240));
+}
+
+#[test]
+fn hevc_compression_succeeds_and_tags_hvc1() {
+    if !has_encoder("libx265") {
+        eprintln!("skipping HEVC test: libx265 is not available");
+        return;
+    }
+    let Some(media) = fixtures() else { return };
+    let work = test_directory();
+    let output = work.path().join("hevc.mp4");
+    let target = fs::metadata(&media.audio_video).unwrap().len() * 9 / 10;
+    let result = Command::new(env!("CARGO_BIN_EXE_fp"))
+        .args(["compress"])
+        .arg(&media.audio_video)
+        .arg("--size")
+        .arg(format!("{target}B"))
+        .arg("--codec")
+        .arg("hevc")
+        .arg("--encoder")
+        .arg("software")
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_output_fits(&output, target);
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,codec_tag_string",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let streams = String::from_utf8_lossy(&probe.stdout);
+    assert!(streams.contains("codec_name=hevc"), "{streams}");
+    assert!(streams.contains("codec_tag_string=hvc1"), "{streams}");
+}
+
+#[test]
 fn dry_run_shows_initial_plan_without_running_or_modifying_destination() {
     let Some(media) = fixtures() else { return };
     let work = test_directory();
     let output = work.path().join("dry-run.mp4");
     fs::write(&output, b"existing destination").unwrap();
     let target = fs::metadata(&media.audio_video).unwrap().len() / 2;
-    let result = Command::new(env!("CARGO_BIN_EXE_tool"))
+    let result = Command::new(env!("CARGO_BIN_EXE_fp"))
         .args(["compress"])
         .arg(&media.audio_video)
         .arg("--size")
         .arg(format!("{target}B"))
         .arg("--dry-run")
+        .arg("--encoder")
+        .arg("software")
         .arg("-o")
         .arg(&output)
         .output()

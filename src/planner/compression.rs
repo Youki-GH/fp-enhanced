@@ -1,12 +1,34 @@
+use crate::ffmpeg::encoder::{Codec, MAX_QUALITY, MIN_QUALITY, VideoEncoder};
 use crate::probe::ffprobe::Probe;
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-pub const MIN_CRF: u8 = 18;
-pub const MAX_CRF: u8 = 51;
 pub const MAX_ATTEMPTS: usize = 5;
-const SIZE_HEADROOM: f64 = 0.88;
+pub(crate) const SIZE_HEADROOM: f64 = 0.88;
 const DEFAULT_AUDIO_BITRATE: u64 = 96_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeTarget {
+    Bytes(u64),
+    /// A share of each input file: `value / scale` percent (50% = 50/1).
+    Percent {
+        value: u64,
+        scale: u64,
+    },
+}
+
+impl SizeTarget {
+    /// Resolve to a byte limit for one input file.
+    pub fn resolve(self, input_bytes: u64) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Percent { value, scale } => {
+                let bytes = input_bytes as u128 * value as u128 / (scale as u128 * 100);
+                bytes.clamp(1, u64::MAX as u128) as u64
+            }
+        }
+    }
+}
 
 pub fn parse_size(input: &str) -> Result<u64> {
     let value = input.trim().to_ascii_lowercase();
@@ -25,35 +47,11 @@ pub fn parse_size(input: &str) -> Result<u64> {
         "gib" => 1 << 30,
         _ => bail!("invalid target size '{input}'. Use B, KB, MB, or GB"),
     };
-    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-    if number.matches('.').count() > 1
-        || (!whole.is_empty() && !whole.bytes().all(|b| b.is_ascii_digit()))
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-        || (whole.is_empty() && fraction.is_empty())
-    {
-        bail!("invalid target size '{input}'. Try 8 MB, 500 KB, or 1.5 GB");
-    }
-    let scale = 10_u128
-        .checked_pow(fraction.len() as u32)
-        .ok_or_else(|| anyhow::anyhow!("invalid target size '{input}'"))?;
-    let whole = if whole.is_empty() {
-        0
-    } else {
-        whole
-            .parse::<u128>()
-            .map_err(|_| anyhow::anyhow!("invalid target size '{input}'"))?
-    };
-    let fractional = if fraction.is_empty() {
-        0
-    } else {
-        fraction
-            .parse::<u128>()
-            .map_err(|_| anyhow::anyhow!("invalid target size '{input}'"))?
-    };
-    let numerator = whole
-        .checked_mul(scale)
-        .and_then(|v| v.checked_add(fractional))
-        .and_then(|v| v.checked_mul(multiplier))
+    let (numerator, scale) = decimal_parts(number).ok_or_else(|| {
+        anyhow::anyhow!("invalid target size '{input}'. Try 8 MB, 500 KB, or 1.5 GB")
+    })?;
+    let numerator = numerator
+        .checked_mul(multiplier)
         .ok_or_else(|| anyhow::anyhow!("target size '{input}' is too large"))?;
     let bytes = numerator / scale;
     if bytes == 0 || bytes > u64::MAX as u128 {
@@ -63,6 +61,55 @@ pub fn parse_size(input: &str) -> Result<u64> {
         );
     }
     Ok(bytes as u64)
+}
+
+/// Parse an absolute size (`25mb`) or a percentage of each input (`50%`).
+pub fn parse_target(input: &str) -> Result<SizeTarget> {
+    let value = input.trim();
+    let Some(number) = value.strip_suffix('%') else {
+        return parse_size(value).map(SizeTarget::Bytes);
+    };
+    let (numerator, scale) = decimal_parts(number.trim()).ok_or_else(|| {
+        anyhow::anyhow!("invalid maximum size '{input}'. Try 50%, 25 MB, or 1.5 GB")
+    })?;
+    let limit = scale
+        .checked_mul(100)
+        .ok_or_else(|| anyhow::anyhow!("maximum size '{input}' has too many digits"))?;
+    if numerator == 0 {
+        bail!("maximum size '{input}' must be greater than 0%");
+    }
+    if numerator > limit {
+        bail!("maximum size '{input}' must be at most 100%");
+    }
+    let value = u64::try_from(numerator)
+        .map_err(|_| anyhow::anyhow!("maximum size '{input}' has too many digits"))?;
+    let scale = u64::try_from(scale)
+        .map_err(|_| anyhow::anyhow!("maximum size '{input}' has too many digits"))?;
+    Ok(SizeTarget::Percent { value, scale })
+}
+
+/// Split a decimal like `12.5` into `(125, 10)`: the value is numerator / scale.
+fn decimal_parts(number: &str) -> Option<(u128, u128)> {
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if number.matches('.').count() > 1
+        || (!whole.is_empty() && !whole.bytes().all(|b| b.is_ascii_digit()))
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || (whole.is_empty() && fraction.is_empty())
+    {
+        return None;
+    }
+    let scale = 10_u128.checked_pow(fraction.len() as u32)?;
+    let whole = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u128>().ok()?
+    };
+    let fractional = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u128>().ok()?
+    };
+    Some((whole.checked_mul(scale)?.checked_add(fractional)?, scale))
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +164,7 @@ impl QualitySearch {
         }
     }
 
-    pub fn next_crf(&self) -> Option<u8> {
+    pub fn next_quality(&self) -> Option<u8> {
         if self.attempts >= MAX_ATTEMPTS {
             None
         } else {
@@ -125,25 +172,25 @@ impl QualitySearch {
                 .samples
                 .iter()
                 .filter(|(_, size)| *size > self.target_bytes)
-                .max_by_key(|(crf, _)| *crf)
+                .max_by_key(|(quality, _)| *quality)
                 .copied();
             let fitting = self
                 .samples
                 .iter()
                 .filter(|(_, size)| *size <= self.target_bytes)
-                .min_by_key(|(crf, _)| *crf)
+                .min_by_key(|(quality, _)| *quality)
                 .copied();
 
             match (oversized, fitting) {
-                (Some((over_crf, over_size)), Some((fit_crf, fit_size))) => {
-                    let predicted = interpolate_crf(
-                        (over_crf, over_size),
-                        (fit_crf, fit_size),
+                (Some((over_quality, over_size)), Some((fit_quality, fit_size))) => {
+                    let predicted = interpolate_quality(
+                        (over_quality, over_size),
+                        (fit_quality, fit_size),
                         self.target_bytes,
                     );
                     self.pick_untried(
-                        over_crf.saturating_add(1),
-                        fit_crf.saturating_sub(1),
+                        over_quality.saturating_add(1),
+                        fit_quality.saturating_sub(1),
                         predicted,
                     )
                 }
@@ -154,17 +201,20 @@ impl QualitySearch {
                         .filter(|(_, size)| *size > self.target_bytes)
                         .copied()
                         .collect();
-                    points.sort_by_key(|(crf, _)| *crf);
-                    let (base_crf, predicted) = if points.len() >= 2 {
+                    points.sort_by_key(|(quality, _)| *quality);
+                    let (base_quality, predicted) = if points.len() >= 2 {
                         let a = points[points.len() - 2];
                         let b = points[points.len() - 1];
-                        (b.0, interpolate_crf(a, b, self.target_bytes))
+                        (b.0, interpolate_quality(a, b, self.target_bytes))
                     } else {
-                        let (crf, bytes) = points[0];
-                        (crf, estimate_single_sample(crf, bytes, self.target_bytes))
+                        let (quality, bytes) = points[0];
+                        (
+                            quality,
+                            estimate_single_sample(quality, bytes, self.target_bytes),
+                        )
                     };
-                    if base_crf < MAX_CRF {
-                        self.pick_untried(base_crf + 1, MAX_CRF, predicted)
+                    if base_quality < MAX_QUALITY {
+                        self.pick_untried(base_quality + 1, MAX_QUALITY, predicted)
                     } else {
                         None
                     }
@@ -176,35 +226,41 @@ impl QualitySearch {
                         .filter(|(_, size)| *size <= self.target_bytes)
                         .copied()
                         .collect();
-                    points.sort_by_key(|(crf, _)| *crf);
-                    let (base_crf, predicted) = if points.len() >= 2 {
+                    points.sort_by_key(|(quality, _)| *quality);
+                    let (base_quality, predicted) = if points.len() >= 2 {
                         let a = points[0];
                         let b = points[1];
-                        (a.0, interpolate_crf(a, b, self.target_bytes))
+                        (a.0, interpolate_quality(a, b, self.target_bytes))
                     } else {
-                        let (crf, bytes) = points[0];
-                        (crf, estimate_single_sample(crf, bytes, self.target_bytes))
+                        let (quality, bytes) = points[0];
+                        (
+                            quality,
+                            estimate_single_sample(quality, bytes, self.target_bytes),
+                        )
                     };
-                    if base_crf > MIN_CRF {
-                        self.pick_untried(MIN_CRF, base_crf - 1, predicted)
+                    if base_quality > MIN_QUALITY {
+                        self.pick_untried(MIN_QUALITY, base_quality - 1, predicted)
                     } else {
                         None
                     }
                 }
-                (None, None) => Some((MIN_CRF + MAX_CRF) / 2),
+                (None, None) => Some((MIN_QUALITY + MAX_QUALITY) / 2),
             }
         }
     }
 
-    pub fn record(&mut self, crf: u8, output_bytes: u64) {
-        if self.was_tested(crf) {
+    pub fn record(&mut self, quality: u8, output_bytes: u64) {
+        if self.was_tested(quality) {
             return;
         }
         self.attempts += 1;
-        self.samples.push((crf, output_bytes));
-        if output_bytes <= self.target_bytes && self.best.is_none_or(|(best_crf, _)| crf < best_crf)
+        self.samples.push((quality, output_bytes));
+        if output_bytes <= self.target_bytes
+            && self
+                .best
+                .is_none_or(|(best_quality, _)| quality < best_quality)
         {
-            self.best = Some((crf, output_bytes));
+            self.best = Some((quality, output_bytes));
         }
     }
 
@@ -215,8 +271,8 @@ impl QualitySearch {
         self.attempts
     }
 
-    fn was_tested(&self, crf: u8) -> bool {
-        self.samples.iter().any(|(tested, _)| *tested == crf)
+    fn was_tested(&self, quality: u8) -> bool {
+        self.samples.iter().any(|(tested, _)| *tested == quality)
     }
 
     fn pick_untried(&self, low: u8, high: u8, preferred: Option<u8>) -> Option<u8> {
@@ -225,12 +281,12 @@ impl QualitySearch {
         }
         let preferred = preferred.unwrap_or((low + high) / 2).clamp(low, high);
         (low..=high)
-            .filter(|crf| !self.was_tested(*crf))
-            .min_by_key(|crf| crf.abs_diff(preferred))
+            .filter(|quality| !self.was_tested(*quality))
+            .min_by_key(|quality| quality.abs_diff(preferred))
     }
 }
 
-fn interpolate_crf(a: (u8, u64), b: (u8, u64), target: u64) -> Option<u8> {
+fn interpolate_quality(a: (u8, u64), b: (u8, u64), target: u64) -> Option<u8> {
     if a.0 == b.0 || a.1 == 0 || b.1 == 0 || target == 0 {
         return None;
     }
@@ -239,19 +295,21 @@ fn interpolate_crf(a: (u8, u64), b: (u8, u64), target: u64) -> Option<u8> {
     let target = (target as f64).ln();
     let fraction = (target - start) / (end - start);
     let estimate = a.0 as f64 + fraction * (b.0 as f64 - a.0 as f64);
-    (estimate.is_finite() && estimate >= MIN_CRF as f64 && estimate <= MAX_CRF as f64)
+    (estimate.is_finite() && estimate >= MIN_QUALITY as f64 && estimate <= MAX_QUALITY as f64)
         .then_some(estimate.round() as u8)
 }
 
-fn estimate_single_sample(crf: u8, bytes: u64, target: u64) -> Option<u8> {
+fn estimate_single_sample(quality: u8, bytes: u64, target: u64) -> Option<u8> {
     if bytes == 0 || target == 0 {
         return None;
     }
     let delta = 6.0 * (bytes as f64 / target as f64).log2();
-    let estimate = crf as f64 + delta;
-    estimate
-        .is_finite()
-        .then_some(estimate.round().clamp(MIN_CRF as f64, MAX_CRF as f64) as u8)
+    let estimate = quality as f64 + delta;
+    estimate.is_finite().then_some(
+        estimate
+            .round()
+            .clamp(MIN_QUALITY as f64, MAX_QUALITY as f64) as u8,
+    )
 }
 
 pub fn already_at_or_below_target(input_bytes: u64, target_bytes: u64) -> bool {
@@ -282,7 +340,12 @@ fn audio_bitrate(media: &Probe, duration: f64, target_bytes: u64) -> u64 {
 }
 
 pub fn plan(media: &Probe, target_bytes: u64) -> Result<Plan> {
-    let duration = media.duration()?;
+    plan_with_duration(media, target_bytes, media.duration()?)
+}
+
+/// Plan for `target_bytes` over `duration` seconds instead of the whole file,
+/// e.g. when only a trimmed range is encoded.
+pub fn plan_with_duration(media: &Probe, target_bytes: u64, duration: f64) -> Result<Plan> {
     if !duration.is_finite() || duration <= 0.0 {
         bail!("media duration must be greater than zero");
     }
@@ -337,16 +400,84 @@ pub fn output_path(input: &Path) -> PathBuf {
         .join(format!("{stem}-compressed.{extension}"))
 }
 
-pub fn arguments(input: &Path, output: &Path, crf: u8, audio_bitrate: u64) -> Vec<String> {
-    let mut args = vec![
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-n".into(),
+/// Fit the source inside a 16:9 box whose short side is `max_short_side`.
+/// Portrait sources get a 9:16 box (1080p = 1080x1920) instead of being
+/// squeezed into a landscape box. Returns `None` when the source already
+/// fits, so smaller videos are never upscaled.
+pub fn downscale_dimensions(width: u32, height: u32, max_short_side: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let short = max_short_side & !1;
+    let (max_width, max_height) = if height > width {
+        (short, (short as u64 * 16 / 9) as u32)
+    } else {
+        ((short as u64 * 16 / 9) as u32, short)
+    };
+    if width <= max_width && height <= max_height {
+        return None;
+    }
+    let scale = (max_width as f64 / width as f64)
+        .min(max_height as f64 / height as f64)
+        .min(1.0);
+    let scaled_width = ((width as f64 * scale).round() as u32).max(2) & !1;
+    let scaled_height = ((height as f64 * scale).round() as u32).max(2) & !1;
+    Some((scaled_width, scaled_height))
+}
+
+/// Pick a representative slice for a quick quality search: a centered window
+/// of 10% of the video, between 2 and 8 seconds. `None` for clips too short to
+/// make sampling worthwhile.
+pub fn sample_window(duration: f64) -> Option<(f64, f64)> {
+    if !duration.is_finite() || duration < 10.0 {
+        return None;
+    }
+    let length = (duration * 0.1).clamp(2.0, 8.0);
+    Some((((duration - length) / 2.0).max(0.0), length))
+}
+
+/// Insert `-ss`/`-t` around the input so only a slice is encoded.
+pub fn insert_sample_range(args: &mut Vec<String>, start: f64, length: f64) -> Option<()> {
+    let index = args.iter().position(|arg| arg == "-i")?;
+    args.insert(index, "-ss".into());
+    args.insert(index + 1, format!("{start:.3}"));
+    args.insert(index + 4, "-t".into());
+    args.insert(index + 5, format!("{length:.3}"));
+    Some(())
+}
+
+/// Absolute `(start, length)` for a normalized trim range over `duration`.
+pub fn trim_window(range: (f32, f32), duration: f64) -> Option<(f64, f64)> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let low = range.0.min(range.1).clamp(0.0, 1.0) as f64 * duration;
+    let high = range.0.max(range.1).clamp(0.0, 1.0) as f64 * duration;
+    let length = high - low;
+    (length > 0.0).then_some((low, length))
+}
+
+pub fn arguments(
+    input: &Path,
+    output: &Path,
+    codec: Codec,
+    encoder: VideoEncoder,
+    quality: u8,
+    video_bitrate: u64,
+    audio_bitrate: u64,
+    scale: Option<(u32, u32)>,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-n"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    args.extend(encoder.input_args());
+    args.extend([
         "-i".into(),
         input.display().to_string(),
         "-map".into(),
         "0:v:0".into(),
-    ];
+    ]);
     if audio_bitrate > 0 {
         args.extend([
             "-map".into(),
@@ -359,15 +490,11 @@ pub fn arguments(input: &Path, output: &Path, crf: u8, audio_bitrate: u64) -> Ve
     } else {
         args.extend(["-an".into()]);
     }
+    if let Some(filter) = encoder.video_filter(scale) {
+        args.extend(["-vf".into(), filter]);
+    }
+    args.extend(encoder.video_args(codec, quality, video_bitrate));
     args.extend([
-        "-c:v".into(),
-        "libx264".into(),
-        "-preset".into(),
-        "medium".into(),
-        "-crf".into(),
-        crf.to_string(),
-        "-pix_fmt".into(),
-        "yuv420p".into(),
         "-movflags".into(),
         "+faststart".into(),
         "-progress".into(),
@@ -381,6 +508,8 @@ pub fn arguments(input: &Path, output: &Path, crf: u8, audio_bitrate: u64) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffmpeg::encoder::MAX_QUALITY;
+    use crate::ffmpeg::encoder::MIN_QUALITY;
     #[test]
     fn parses_sizes() {
         assert_eq!(parse_size("8mb").unwrap(), 8_000_000);
@@ -396,6 +525,38 @@ mod tests {
         assert!(parse_size("0 B").is_err());
         assert!(parse_size("1.2.3 MB").is_err());
         assert!(parse_size("18446744073709551616 B").is_err());
+    }
+    #[test]
+    fn parses_and_resolves_percentage_targets() {
+        let cases = [
+            ("50%", 1_000, 500),
+            ("50%", 1, 1),
+            ("12.5%", 8_000_000, 1_000_000),
+            ("100%", 4_321, 4_321),
+            ("0.5%", 1_000_000, 5_000),
+            (" 25 % ", 800, 200),
+        ];
+        for (input, input_bytes, expected) in cases {
+            assert_eq!(
+                parse_target(input).unwrap().resolve(input_bytes),
+                expected,
+                "{input}"
+            );
+        }
+        assert_eq!(parse_target("25mb").unwrap(), SizeTarget::Bytes(25_000_000));
+    }
+
+    #[test]
+    fn rejects_bad_percentage_targets() {
+        for input in ["0%", "100.1%", "150%", "%", "-5%", "1.2.3%"] {
+            assert!(parse_target(input).is_err(), "{input}");
+        }
+        assert!(
+            parse_target("150%")
+                .unwrap_err()
+                .to_string()
+                .contains("at most 100%")
+        );
     }
 
     #[test]
@@ -415,44 +576,44 @@ mod tests {
         serde_json::from_str(r#"{"format":{"duration":"296","size":"45600000"},"streams":[{"codec_type":"video","codec_name":"h264","width":854,"height":480},{"codec_type":"audio","bit_rate":"192000","channels":2}]}"#).unwrap()
     }
     #[test]
-    fn crf_search_selects_best_fit_and_rejects_oversize() {
+    fn quality_search_selects_best_fit_and_rejects_oversize() {
         let mut search = QualitySearch::new(8_000_000);
-        let first = search.next_crf().unwrap();
-        assert_eq!(first, (MIN_CRF + MAX_CRF) / 2);
+        let first = search.next_quality().unwrap();
+        assert_eq!(first, (MIN_QUALITY + MAX_QUALITY) / 2);
         search.record(first, 12_000_000);
         assert!(search.best().is_none());
-        let second = search.next_crf().unwrap();
+        let second = search.next_quality().unwrap();
         assert_eq!(second, 38);
         search.record(second, 9_000_000);
-        let third = search.next_crf().unwrap();
+        let third = search.next_quality().unwrap();
         assert_eq!(third, 40);
         search.record(third, 7_900_000);
-        let fourth = search.next_crf().unwrap();
+        let fourth = search.next_quality().unwrap();
         assert!(fourth < third && fourth > second);
         search.record(fourth, 8_100_000);
         assert_eq!(search.best(), Some((third, 7_900_000)));
         assert_eq!(search.attempts(), 4);
-        assert!(search.next_crf().is_none());
+        assert!(search.next_quality().is_none());
     }
     #[test]
-    fn crf_bounds_interpolation_and_single_sample_estimates_are_safe() {
-        let estimate = interpolate_crf((34, 12_000_000), (51, 5_000_000), 8_000_000).unwrap();
-        assert!((MIN_CRF..=MAX_CRF).contains(&estimate));
-        assert!(interpolate_crf((34, 0), (51, 5_000_000), 8_000_000).is_none());
-        assert!(interpolate_crf((34, 9_000_000), (34, 5_000_000), 8_000_000).is_none());
-        assert_eq!(estimate_single_sample(18, u64::MAX, 1), Some(MAX_CRF));
+    fn quality_bounds_interpolation_and_single_sample_estimates_are_safe() {
+        let estimate = interpolate_quality((34, 12_000_000), (51, 5_000_000), 8_000_000).unwrap();
+        assert!((MIN_QUALITY..=MAX_QUALITY).contains(&estimate));
+        assert!(interpolate_quality((34, 0), (51, 5_000_000), 8_000_000).is_none());
+        assert!(interpolate_quality((34, 9_000_000), (34, 5_000_000), 8_000_000).is_none());
+        assert_eq!(estimate_single_sample(18, u64::MAX, 1), Some(MAX_QUALITY));
         assert_eq!(estimate_single_sample(51, 0, 1), None);
     }
 
     #[test]
-    fn search_handles_extreme_targets_and_measured_sizes_without_duplicate_crfs() {
+    fn search_handles_extreme_targets_and_measured_sizes_without_duplicate_values() {
         for target in [1, u64::MAX] {
             let mut search = QualitySearch::new(target);
             let mut seen = Vec::new();
-            while let Some(crf) = search.next_crf() {
-                assert!((MIN_CRF..=MAX_CRF).contains(&crf));
-                assert!(!seen.contains(&crf));
-                seen.push(crf);
+            while let Some(quality) = search.next_quality() {
+                assert!((MIN_QUALITY..=MAX_QUALITY).contains(&quality));
+                assert!(!seen.contains(&quality));
+                seen.push(quality);
                 let measured = if seen.len() == 1 {
                     u64::MAX
                 } else if seen.len() == 2 {
@@ -460,7 +621,7 @@ mod tests {
                 } else {
                     u64::MAX / seen.len() as u64
                 };
-                search.record(crf, measured);
+                search.record(quality, measured);
             }
             assert!(seen.len() <= MAX_ATTEMPTS);
             assert_eq!(search.attempts(), seen.len());
@@ -531,10 +692,105 @@ mod tests {
     }
     #[test]
     fn generates_quality_arguments() {
-        let args = arguments(Path::new("a b.mp4"), Path::new("out.mp4"), 29, 96_000);
+        let args = arguments(
+            Path::new("a b.mp4"),
+            Path::new("out.mp4"),
+            Codec::H264,
+            VideoEncoder::Software,
+            29,
+            2_000_000,
+            96_000,
+            None,
+        );
         assert!(args.windows(2).any(|w| w == ["-i", "a b.mp4"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
         assert!(args.windows(2).any(|w| w == ["-crf", "29"]));
         assert!(args.windows(2).any(|w| w == ["-b:a", "96k"]));
         assert!(args.contains(&"pipe:1".into()));
+    }
+
+    #[test]
+    fn downscale_dimensions_fit_the_short_side_in_either_orientation() {
+        assert_eq!(downscale_dimensions(3840, 2160, 1080), Some((1920, 1080)));
+        assert_eq!(downscale_dimensions(4096, 2160, 1080), Some((1920, 1012)));
+        assert_eq!(downscale_dimensions(3840, 1600, 1080), Some((1920, 800)));
+        assert_eq!(downscale_dimensions(7680, 4320, 1080), Some((1920, 1080)));
+        assert_eq!(downscale_dimensions(2160, 3840, 1080), Some((1080, 1920)));
+        assert_eq!(downscale_dimensions(1080, 1920, 720), Some((720, 1280)));
+        assert_eq!(downscale_dimensions(1080, 1920, 1080), None);
+        assert_eq!(downscale_dimensions(608, 1080, 1080), None);
+        assert_eq!(downscale_dimensions(1920, 1080, 1080), None);
+        assert_eq!(downscale_dimensions(1280, 720, 1080), None);
+        assert_eq!(downscale_dimensions(3840, 2160, 2160), None);
+        assert_eq!(downscale_dimensions(0, 0, 1080), None);
+        let (width, height) = downscale_dimensions(3840, 2160, 1081).unwrap();
+        assert_eq!((width, height), (1920, 1080));
+        assert_eq!(width % 2, 0);
+        assert_eq!(height % 2, 0);
+    }
+
+    #[test]
+    fn sample_windows_are_short_and_centered() {
+        assert_eq!(sample_window(5.0), None);
+        assert_eq!(sample_window(f64::NAN), None);
+        assert_eq!(sample_window(10.0), Some((4.0, 2.0)));
+        assert_eq!(sample_window(60.0), Some((27.0, 6.0)));
+        assert_eq!(sample_window(3600.0), Some((1796.0, 8.0)));
+        let mut args: Vec<String> = ["-i", "in.mp4"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(insert_sample_range(&mut args, 1.5, 3.0), Some(()));
+        assert_eq!(args, ["-ss", "1.500", "-i", "in.mp4", "-t", "3.000"]);
+    }
+
+    #[test]
+    fn plan_with_duration_scales_the_bitrate_budget() {
+        let full = plan(&fixture(), 8_000_000).unwrap();
+        let half = plan_with_duration(&fixture(), 8_000_000, full.duration / 2.0).unwrap();
+        assert_eq!(half.duration, full.duration / 2.0);
+        assert!(half.estimated_video_bitrate > full.estimated_video_bitrate);
+        assert!(half.quality.recommendations[0] < full.quality.recommendations[0]);
+    }
+
+    #[test]
+    fn trim_windows_map_normalized_ranges() {
+        assert_eq!(trim_window((0.25, 0.75), 10.0), Some((2.5, 5.0)));
+        assert_eq!(trim_window((0.75, 0.25), 10.0), Some((2.5, 5.0)));
+        assert_eq!(trim_window((0.0, 1.0), 10.0), Some((0.0, 10.0)));
+        assert_eq!(trim_window((0.5, 0.5), 10.0), None);
+        assert_eq!(trim_window((0.0, 1.0), 0.0), None);
+    }
+
+    #[test]
+    fn downscale_filter_is_added_to_the_argument_list() {
+        let args = arguments(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            Codec::Hevc,
+            VideoEncoder::Software,
+            30,
+            2_000_000,
+            96_000,
+            Some((1920, 1080)),
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-vf", "scale=1920:1080"])
+        );
+    }
+
+    #[test]
+    fn generates_hevc_arguments_with_mov_compatible_tag() {
+        let args = arguments(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            Codec::Hevc,
+            VideoEncoder::Software,
+            30,
+            2_000_000,
+            96_000,
+            None,
+        );
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx265"]));
+        assert!(args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+        assert!(args.windows(2).any(|w| w == ["-crf", "30"]));
     }
 }

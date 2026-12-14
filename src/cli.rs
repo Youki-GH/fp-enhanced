@@ -1,13 +1,14 @@
+use crate::ffmpeg::encoder::{Codec, EncoderChoice};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "tool",
+    name = "fp",
     version,
-    about = "A simple, interactive media CLI powered by FFmpeg.",
-    after_help = "Examples:\n  tool compress video.mp4\n  tool compress video.mp4 --size 8mb\n  tool compress video.mp4 --size 8mb -o small.mp4\n  tool compress video.mp4 --size 8mb --dry-run"
+    about = "A simple media compressor with a CLI and local GUI, powered by FFmpeg.",
+    after_help = "Examples:\n  fp compress video.mp4\n  fp compress video.mp4 --size 8mb\n  fp compress video.mp4 --size 50%\n  fp compress video.mp4 --size 8mb -o small.mp4\n  fp compress video.mp4 --size 8mb --dry-run\n  fp compress video.mp4 --size 8mb --downscale 1080p\n  fp compress a.mp4 b.mp4 --size 8mb -o compressed/\n  fp compress video.mp4 --size 8mb --encoder auto\n  fp compress video.mp4 --size 8mb --codec hevc --encoder auto\n  fp gui"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -17,7 +18,9 @@ pub struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Compress {
-        input: PathBuf,
+        #[arg(required = true, num_args = 1..)]
+        inputs: Vec<PathBuf>,
+        /// Maximum output size: bytes (25mb) or a percentage of each input (50%).
         #[arg(long, value_name = "SIZE")]
         size: Option<String>,
         #[arg(short, long)]
@@ -28,18 +31,92 @@ enum Commands {
         verbose: bool,
         #[arg(long)]
         force: bool,
+        /// Output video codec. HEVC falls back to H.264 when unavailable.
+        #[arg(long, value_enum, default_value = "hevc")]
+        codec: Codec,
+        /// Downscale so the short side is at most this value (1080p: 1920x1080
+        /// landscape, 1080x1920 portrait). Never upscales.
+        #[arg(long, value_name = "SHORT_SIDE", value_parser = parse_downscale)]
+        downscale: Option<u32>,
+        /// Video encoder. "auto" picks a usable hardware encoder.
+        #[arg(long, value_enum, default_value = "auto")]
+        encoder: EncoderChoice,
     },
+    #[cfg(not(target_os = "android"))]
+    /// Open the native batch GUI.
+    Gui {
+        /// Files to add to the queue when the window opens.
+        #[arg(value_name = "INPUT")]
+        inputs: Vec<PathBuf>,
+        /// Initial maximum size: bytes (25mb) or a percentage of each input (50%).
+        #[arg(long, value_name = "SIZE")]
+        size: Option<String>,
+        /// Start compressing immediately with the initial settings.
+        #[arg(long)]
+        start: bool,
+    },
+}
+
+fn parse_downscale(input: &str) -> Result<u32, String> {
+    let value = input.trim().trim_end_matches(['p', 'P']);
+    let height: u32 = value
+        .parse()
+        .map_err(|_| format!("invalid resolution '{input}'. Try 1080p or 720p"))?;
+    if !(240..=4320).contains(&height) {
+        return Err(format!(
+            "resolution must be between 240p and 4320p, got '{input}'"
+        ));
+    }
+    Ok(height)
 }
 
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Compress {
-            input,
+            inputs,
             size,
             output,
             dry_run,
             verbose,
             force,
-        } => crate::commands::compress::run(input, size, output, dry_run, verbose, force),
+            codec,
+            encoder,
+            downscale,
+        } => crate::commands::compress::run(
+            inputs,
+            crate::commands::compress::CompressOptions {
+                size,
+                output,
+                dry_run,
+                verbose,
+                force,
+                codec,
+                encoder,
+                downscale,
+            },
+        ),
+        #[cfg(not(target_os = "android"))]
+        Commands::Gui {
+            inputs,
+            size,
+            start,
+        } => crate::gui::run(inputs, size, start),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_downscale_heights() {
+        assert_eq!(parse_downscale("1080p").unwrap(), 1080);
+        assert_eq!(parse_downscale("1080P").unwrap(), 1080);
+        assert_eq!(parse_downscale(" 720p ").unwrap(), 720);
+        assert_eq!(parse_downscale("1080").unwrap(), 1080);
+        assert_eq!(parse_downscale("4320p").unwrap(), 4320);
+        for invalid in ["", "4k", "1080i", "0", "239", "4321", "p"] {
+            assert!(parse_downscale(invalid).is_err(), "{invalid}");
+        }
     }
 }

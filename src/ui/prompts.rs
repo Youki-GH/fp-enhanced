@@ -1,18 +1,18 @@
-use crate::planner::compression::{self, Plan};
+use crate::planner::compression::{self, Plan, SizeTarget};
 use anyhow::Result;
 use dialoguer::{Input, Select};
 use std::path::{Path, PathBuf};
 
-pub fn choose_size() -> Result<u64> {
-    let presets = ["10 MB", "25 MB", "50 MB", "100 MB", "Custom"];
+pub fn choose_size() -> Result<SizeTarget> {
+    let presets = ["50%", "10 MB", "25 MB", "50 MB", "100 MB", "Custom"];
     let choice = Select::new()
         .with_prompt("Maximum file size?")
         .items(&presets)
-        .default(1)
+        .default(0)
         .interact()?;
-    let size = if choice == 4 {
+    let size = if choice == presets.len() - 1 {
         Input::<String>::new()
-            .with_prompt("Enter a maximum size (for example 8mb, 25mb, 500mb, 1gb)")
+            .with_prompt("Enter a maximum size (for example 8mb, 25mb, 1gb, or 50%)")
             .validate_with(|input: &String| validate_custom_size(input))
             .interact_text()?
     } else {
@@ -32,13 +32,13 @@ pub fn choose_output_path(default_path: &Path, allow_existing: bool) -> Result<P
     Ok(PathBuf::from(path))
 }
 
-fn parse_custom_size(input: &str) -> Result<u64> {
-    compression::parse_size(input)
+fn parse_custom_size(input: &str) -> Result<SizeTarget> {
+    compression::parse_target(input)
 }
 
 fn validate_custom_size(input: &str) -> std::result::Result<(), String> {
     if input.trim().is_empty() {
-        return Err("enter a size such as 8mb, 500kb, or 1gb".into());
+        return Err("enter a size such as 8mb, 500kb, 1gb, or 50%".into());
     }
     parse_custom_size(input)
         .map(|_| ())
@@ -138,10 +138,19 @@ mod tests {
 
     #[test]
     fn validates_custom_target_sizes_with_the_shared_parser() {
-        for size in ["8mb", "25mb", "500mb", "1gb", "1.5 GB"] {
+        for size in ["8mb", "25mb", "500mb", "1gb", "1.5 GB", "50%", "12.5%"] {
             assert!(parse_custom_size(size).is_ok(), "{size}");
         }
-        for size in ["", "banana", "-8mb", "0mb", "18446744073709551616b", "8mxb"] {
+        for size in [
+            "",
+            "banana",
+            "-8mb",
+            "0mb",
+            "18446744073709551616b",
+            "8mxb",
+            "0%",
+            "150%",
+        ] {
             assert!(validate_custom_size(size).is_err(), "{size}");
         }
         assert!(
