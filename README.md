@@ -2,6 +2,7 @@
 
 **Give it a size. It figures out the compression.**
 
+> **AI-assisted:** This repository is developed with AI assistance, including code, documentation, and testing.
 
 https://github.com/user-attachments/assets/2d6f609a-dc4c-4168-8f86-0d0eafe98aef
 
