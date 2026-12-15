@@ -38,13 +38,21 @@ pub fn run(inputs: Vec<PathBuf>, options: CompressOptions) -> Result<()> {
     if inputs.is_empty() {
         bail!("provide at least one input file");
     }
+    let batch = inputs.len() > 1;
     let size_was_provided = size.is_some();
+    let interactive = !batch && !size_was_provided;
+    let probed = if interactive {
+        let media = ffprobe::inspect(&inputs[0])?;
+        let input_bytes = fs::metadata(&inputs[0])?.len();
+        print_input_summary(&inputs[0], &media, input_bytes)?;
+        Some((media, input_bytes))
+    } else {
+        None
+    };
     let target = match size {
         Some(size) => compression::parse_target(&size)?,
         None => prompts::choose_size()?,
     };
-    let batch = inputs.len() > 1;
-    let interactive = !batch && !size_was_provided;
     let outputs = resolve_outputs(&inputs, output, batch, interactive, dry_run)?;
 
     let mut config = JobConfig {
@@ -58,8 +66,10 @@ pub fn run(inputs: Vec<PathBuf>, options: CompressOptions) -> Result<()> {
         warn_aggressive: !interactive,
         dry_run,
     };
-    if interactive && !interactive_preflight(&inputs[0], &mut config)? {
-        return Ok(());
+    if let Some((media, input_bytes)) = &probed {
+        if !interactive_preflight(&inputs[0], media, *input_bytes, &mut config)? {
+            return Ok(());
+        }
     }
 
     let cancel = AtomicBool::new(false);
@@ -176,19 +186,16 @@ fn resolve_outputs(
     }
 }
 
-fn interactive_preflight(input: &Path, config: &mut JobConfig) -> Result<bool> {
-    let media = ffprobe::inspect(input)?;
-    let input_size = fs::metadata(input)?.len();
-    let target_bytes = config.target.resolve(input_size);
+fn print_input_summary(input: &Path, media: &ffprobe::Probe, input_bytes: u64) -> Result<()> {
     let width = media.video().and_then(|v| v.width).unwrap_or(0);
     let height = media.video().and_then(|v| v.height).unwrap_or(0);
     println!(
-        "\nInput:       {} ({})\nDuration:    {}\nResolution:  {}x{} • {}\nAudio:       {}\nTarget:      {}",
+        "\nInput:       {}\nOriginal:    {}\nDuration:    {}\nResolution:  {}x{} • {}\nAudio:       {}",
         input
             .file_name()
             .unwrap_or(input.as_os_str())
             .to_string_lossy(),
-        prompts::human_size(input_size),
+        prompts::human_size(input_bytes),
         prompts::duration(media.duration()?),
         width,
         height,
@@ -199,20 +206,32 @@ fn interactive_preflight(input: &Path, config: &mut JobConfig) -> Result<bool> {
         media
             .audio()
             .and_then(|v| v.codec_name.as_deref())
-            .unwrap_or("none"),
-        prompts::human_size(target_bytes)
+            .unwrap_or("none")
     );
+    Ok(())
+}
+
+fn interactive_preflight(
+    _input: &Path,
+    media: &ffprobe::Probe,
+    input_bytes: u64,
+    config: &mut JobConfig,
+) -> Result<bool> {
+    let target_bytes = config.target.resolve(input_bytes);
+    let width = media.video().and_then(|v| v.width).unwrap_or(0);
+    let height = media.video().and_then(|v| v.height).unwrap_or(0);
+    println!("\nTarget:      {}", prompts::human_size(target_bytes));
 
     let scale = config
         .downscale
         .and_then(|max_height| compression::downscale_dimensions(width, height, max_height));
-    if compression::already_at_or_below_target(input_size, target_bytes)
+    if compression::already_at_or_below_target(input_bytes, target_bytes)
         && !config.force
         && scale.is_none()
     {
         println!(
             "\n✔ Input is already at or below the maximum size.\n\nCurrent: {}\nMaximum: {}\n\nNo compression needed.",
-            prompts::human_size(input_size),
+            prompts::human_size(input_bytes),
             prompts::human_size(target_bytes)
         );
         if !prompts::confirm_compress_anyway()? {
@@ -407,10 +426,11 @@ impl Reporter {
             JobEvent::DryRun {
                 args,
                 initial,
+                selected,
                 max_attempts,
             } => {
                 println!(
-                    "\n{}Dry run: no encoding or output file will be created. Initial candidate: {initial}. The selected candidate may use a different quality after measured encodes (up to {max_attempts}).\n\n{}Initial FFmpeg arguments:\n{}ffmpeg {}",
+                    "\n{}Dry run: no encoding or output file will be created. Initial candidate: {initial}. Estimated quality search selection: {selected} (up to {max_attempts} attempts, sizes estimated).\n\n{}FFmpeg arguments:\n{}ffmpeg {}",
                     self.indent(),
                     self.indent(),
                     self.indent(),

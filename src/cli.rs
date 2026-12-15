@@ -21,7 +21,7 @@ enum Commands {
         #[arg(required = true, num_args = 1..)]
         inputs: Vec<PathBuf>,
         /// Maximum output size: bytes (25mb) or a percentage of each input (50%).
-        #[arg(long, value_name = "SIZE")]
+        #[arg(long, short = 's', value_name = "SIZE")]
         size: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -49,11 +49,15 @@ enum Commands {
         #[arg(value_name = "INPUT")]
         inputs: Vec<PathBuf>,
         /// Initial maximum size: bytes (25mb) or a percentage of each input (50%).
-        #[arg(long, value_name = "SIZE")]
+        #[arg(long, short = 's', value_name = "SIZE")]
         size: Option<String>,
         /// Start compressing immediately with the initial settings.
         #[arg(long)]
         start: bool,
+    },
+    /// Print a shell completion script for fp.
+    Completions {
+        shell: clap_complete::Shell,
     },
 }
 
@@ -101,12 +105,27 @@ pub fn run(cli: Cli) -> Result<()> {
             size,
             start,
         } => crate::gui::run(inputs, size, start),
+        Commands::Completions { shell } => {
+            let mut command = <Cli as clap::CommandFactory>::command();
+            clap_complete::generate(shell, &mut command, "fp", &mut std::io::stdout());
+            Ok(())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_completions_and_short_size_flag() {
+        assert!(Cli::try_parse_from(["fp", "completions", "bash"]).is_ok());
+        let cli = Cli::try_parse_from(["fp", "compress", "video.mp4", "-s", "25mb"]).unwrap();
+        match cli.command {
+            Commands::Compress { size, .. } => assert_eq!(size.as_deref(), Some("25mb")),
+            _ => panic!("expected compress command"),
+        }
+    }
 
     #[test]
     fn parses_downscale_heights() {

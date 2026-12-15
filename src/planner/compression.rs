@@ -457,9 +457,8 @@ pub fn trim_window(range: (f32, f32), duration: f64) -> Option<(f64, f64)> {
     (length > 0.0).then_some((low, length))
 }
 
-pub fn arguments(
+fn base_arguments(
     input: &Path,
-    output: &Path,
     codec: Codec,
     encoder: VideoEncoder,
     quality: u8,
@@ -494,6 +493,28 @@ pub fn arguments(
         args.extend(["-vf".into(), filter]);
     }
     args.extend(encoder.video_args(codec, quality, video_bitrate));
+    args
+}
+
+pub fn arguments(
+    input: &Path,
+    output: &Path,
+    codec: Codec,
+    encoder: VideoEncoder,
+    quality: u8,
+    video_bitrate: u64,
+    audio_bitrate: u64,
+    scale: Option<(u32, u32)>,
+) -> Vec<String> {
+    let mut args = base_arguments(
+        input,
+        codec,
+        encoder,
+        quality,
+        video_bitrate,
+        audio_bitrate,
+        scale,
+    );
     args.extend([
         "-movflags".into(),
         "+faststart".into(),
@@ -501,6 +522,69 @@ pub fn arguments(
         "pipe:1".into(),
         "-nostats".into(),
         output.display().to_string(),
+    ]);
+    args
+}
+
+/// FFmpeg muxer used when streaming a compressed video to a pipe. The muxer
+/// follows the destination file extension so a direct SMB output keeps its
+/// name.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn stream_muxer(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mov") => "mov",
+        Some("mkv") => "matroska",
+        Some("webm") => "webm",
+        Some("ts") | Some("mts") | Some("m2ts") => "mpegts",
+        Some("avi") => "avi",
+        Some("flv") => "flv",
+        Some("mpg") | Some("mpeg") => "mpeg",
+        Some("wmv") => "asf",
+        _ => "mp4",
+    }
+}
+
+/// Build FFmpeg arguments that write the compressed video to stdout and
+/// progress to stderr. Used for direct processing without a local file.
+pub fn streaming_arguments(
+    input: &Path,
+    muxer: &str,
+    codec: Codec,
+    encoder: VideoEncoder,
+    quality: u8,
+    video_bitrate: u64,
+    audio_bitrate: u64,
+    scale: Option<(u32, u32)>,
+) -> Vec<String> {
+    let mut args = base_arguments(
+        input,
+        codec,
+        encoder,
+        quality,
+        video_bitrate,
+        audio_bitrate,
+        scale,
+    );
+    if matches!(muxer, "mp4" | "mov") {
+        // A pipe is not seekable, so moov cannot be moved to the front after
+        // encoding. Fragmented MP4 is streamable and remains a valid video.
+        args.extend([
+            "-movflags".into(),
+            "frag_keyframe+empty_moov+default_base_moof".into(),
+        ]);
+    }
+    args.extend([
+        "-f".into(),
+        muxer.to_owned(),
+        "-progress".into(),
+        "pipe:2".into(),
+        "-nostats".into(),
+        "pipe:1".into(),
     ]);
     args
 }
@@ -792,5 +876,35 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-c:v", "libx265"]));
         assert!(args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
         assert!(args.windows(2).any(|w| w == ["-crf", "30"]));
+    }
+
+    #[test]
+    fn streaming_arguments_write_fragmented_mp4_to_stdout() {
+        let args = streaming_arguments(
+            Path::new("http://127.0.0.1:1234/token"),
+            "mp4",
+            Codec::H264,
+            VideoEncoder::Software,
+            28,
+            2_000_000,
+            96_000,
+            None,
+        );
+        assert!(args.windows(2).any(|w| w == ["-f", "mp4"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-movflags", "frag_keyframe+empty_moov+default_base_moof"]));
+        assert!(args.windows(2).any(|w| w == ["-progress", "pipe:2"]));
+        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+        assert!(!args.contains(&"+faststart".into()));
+    }
+
+    #[test]
+    fn stream_muxer_follows_output_extension() {
+        assert_eq!(stream_muxer(Path::new("clip.mp4")), "mp4");
+        assert_eq!(stream_muxer(Path::new("clip.mkv")), "matroska");
+        assert_eq!(stream_muxer(Path::new("clip.mov")), "mov");
+        assert_eq!(stream_muxer(Path::new("clip.ts")), "mpegts");
+        assert_eq!(stream_muxer(Path::new("clip")), "mp4");
     }
 }

@@ -1,6 +1,7 @@
 use crate::error::AppError;
 use anyhow::Result;
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -10,7 +11,11 @@ pub const MAX_QUALITY: u8 = 51;
 const PROBE_QUALITY: u8 = (MIN_QUALITY + MAX_QUALITY) / 2;
 const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+/// SVT-AV1 preset for software AV1: fast enough for interactive use while
+/// keeping most of the efficiency.
+const SVT_AV1_PRESET: &str = "8";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum Codec {
     /// H.264 / AVC, the most compatible choice.
     #[value(name = "h264", alias = "avc")]
@@ -18,6 +23,9 @@ pub enum Codec {
     /// H.265 / HEVC, smaller files but less compatible.
     #[value(alias = "h265")]
     Hevc,
+    /// AV1, the most efficient codec, with the least playback support.
+    #[value(alias = "av01")]
+    Av1,
 }
 
 impl Codec {
@@ -25,15 +33,16 @@ impl Codec {
         match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum EncoderChoice {
     /// Pick a usable hardware encoder, falling back to software.
     Auto,
-    /// Use the software encoder (libx264 or libx265).
+    /// Use the software encoder (libx264, libx265, or libsvtav1).
     Software,
     /// Use Apple VideoToolbox.
     #[value(name = "videotoolbox", alias = "h264_videotoolbox", alias = "vt")]
@@ -103,6 +112,13 @@ impl VideoEncoder {
             (Self::Vaapi, Codec::Hevc) => "hevc_vaapi",
             (Self::MediaCodec, Codec::H264) => "h264_mediacodec",
             (Self::MediaCodec, Codec::Hevc) => "hevc_mediacodec",
+            (Self::Software, Codec::Av1) => "libsvtav1",
+            (Self::VideoToolbox, Codec::Av1) => "av1_videotoolbox",
+            (Self::Nvenc, Codec::Av1) => "av1_nvenc",
+            (Self::Qsv, Codec::Av1) => "av1_qsv",
+            (Self::Amf, Codec::Av1) => "av1_amf",
+            (Self::Vaapi, Codec::Av1) => "av1_vaapi",
+            (Self::MediaCodec, Codec::Av1) => "av1_mediacodec",
         }
     }
 
@@ -169,7 +185,16 @@ impl VideoEncoder {
         }
         match self {
             Self::Software => {
-                add!("-c:v", self.ffmpeg_name(codec), "-preset", "medium", "-crf");
+                add!(
+                    "-c:v",
+                    self.ffmpeg_name(codec),
+                    "-preset",
+                    match codec {
+                        Codec::Av1 => SVT_AV1_PRESET,
+                        Codec::H264 | Codec::Hevc => "medium",
+                    },
+                    "-crf"
+                );
                 args.push(quality);
                 add!("-pix_fmt", "yuv420p");
             }
@@ -762,5 +787,46 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("H.264 fallback also failed"), "{message}");
+    }
+    const AV1_LIST: &str = "Encoders:\n V..... = Video\n ------\n V....D libsvtav1           AV1 (SVT-AV1)\n";
+
+    #[test]
+    fn software_av1_uses_svt_preset_and_crf() {
+        let args = VideoEncoder::Software.video_args(Codec::Av1, 29, 2_000_000);
+        assert_eq!(args[0], "-c:v");
+        assert_eq!(args[1], "libsvtav1");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-preset", SVT_AV1_PRESET])
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-crf", "29"]));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+    }
+
+    #[test]
+    fn software_av1_resolves_and_does_not_fall_back_to_h264() {
+        let selection = resolve_with_encoders(
+            EncoderChoice::Software,
+            Codec::Av1,
+            Path::new("in.mp4"),
+            false,
+            None,
+            AV1_LIST,
+        )
+        .unwrap();
+        assert_eq!(selection.codec, Codec::Av1);
+        assert_eq!(selection.encoder, VideoEncoder::Software);
+        assert!(selection.notice.is_none());
+
+        let error = resolve_with_encoders(
+            EncoderChoice::Software,
+            Codec::Av1,
+            Path::new("in.mp4"),
+            false,
+            None,
+            H264_ONLY,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("libsvtav1"));
     }
 }

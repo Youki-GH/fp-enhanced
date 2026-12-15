@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{path::Path, process::Command};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Probe {
     #[serde(default)]
     pub streams: Vec<Stream>,
@@ -11,13 +11,13 @@ pub struct Probe {
     pub format: Format,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Format {
     pub duration: Option<String>,
     pub bit_rate: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Stream {
     pub codec_type: Option<String>,
     pub codec_name: Option<String>,
@@ -69,6 +69,17 @@ pub fn inspect(path: &Path) -> Result<Probe> {
     if !path.is_file() {
         return Err(AppError::MissingInput(path.display().to_string()).into());
     }
+    inspect_command(path.as_os_str())
+}
+
+/// Inspect a media URL (for example `http://127.0.0.1:...`) instead of a
+/// local file. The URL is passed directly to `ffprobe`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn inspect_url(url: &str) -> Result<Probe> {
+    inspect_command(url.as_ref())
+}
+
+fn inspect_command(input: &std::ffi::OsStr) -> Result<Probe> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -78,7 +89,7 @@ pub fn inspect(path: &Path) -> Result<Probe> {
             "-show_format",
             "-show_streams",
         ])
-        .arg(path)
+        .arg(input)
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {

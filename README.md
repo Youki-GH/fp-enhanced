@@ -108,9 +108,9 @@ fp gui                                     # native batch GUI
 | `--size SIZE` | Maximum output size: bytes (`25mb`, `1gb`) or a percentage of each input (`50%`). Omit it to get the interactive prompt (presets: 50% (default), 10, 25, 50, 100 MB, or custom). |
 | `-o`, `--output` | Output path. For multiple inputs this must be a directory. Default: `<input-name>-compressed.<ext>` next to each input. |
 | `--force` | Compress even if the input is already under the limit. |
-| `--dry-run` | Show the plan and the FFmpeg command without encoding or writing anything. |
+| `--dry-run` | Show the plan, run the quality search with estimated sizes, and print the FFmpeg command without encoding or writing anything. |
 | `-v`, `--verbose` | Show FFmpeg diagnostics on stderr while encoding. |
-| `--codec` | Output codec: `hevc` (default) or `h264`. Falls back to `h264` if no HEVC encoder is available. |
+| `--codec` | Output codec: `hevc` (default), `h264`, or `av1`. Falls back to `h264` if no HEVC encoder is available. |
 | `--downscale HEIGHT` | Downscale to fit within a 16:9 box of `HEIGHT` (for example `1080p` or `720p`). Never upscales. |
 | `--encoder` | `auto` (default), `software`, `videotoolbox`, `nvenc`, `qsv`, `amf`, or `vaapi`. |
 
@@ -140,6 +140,8 @@ fp compress video.mp4 --size 25mb --encoder videotoolbox
 If no hardware encoder works, `auto` falls back to software. Naming a hardware encoder explicitly fails instead of switching to another hardware family; the only automatic codec fallback is HEVC to H.264.
 
 HEVC (`libx265` or a hardware HEVC encoder) is the default codec. It usually produces smaller files at the same quality, but players and upload targets support it less consistently than H.264. If no HEVC encoder is available, `fp` prints a notice and falls back to H.264 automatically. Pass `--codec h264` when compatibility matters. HEVC output is tagged `hvc1` so QuickTime and Apple devices accept it.
+
+AV1 (`--codec av1`) is encoded with SVT-AV1 (`libsvtav1`) in software, or a hardware AV1 encoder when one is available. It is the most efficient of the three codecs, at the cost of slower encodes and spottier playback support. AV1 has no automatic fallback: if no AV1 encoder is available, `fp` stops with an error.
 
 Hardware encoders have a higher minimum bitrate than software encoders. If a very small target fails, retry with `--encoder software`.
 
@@ -180,12 +182,14 @@ fp gui --size 25mb --start video-1.mp4 video-2.mp4
 ```
 
 - Native desktop window; no browser or local server.
-- Queue files with the native file picker, drag and drop, or by passing them on the command line.
-- Per-file status, progress, source codec/bitrate/resolution, encoder, output path, and an optional per-file target size; source info is probed as soon as files are queued; cancel a running batch.
-- Size (with a percentage slider and a live estimated output video bitrate), codec, encoder, downscale, output folder, and force are available in the window.
+- On Android the same GUI uses a touch layout with the system status bar visible: one compact top bar with Queue/Settings tabs and Add, a full-screen file browser with Downloads/Movies/DCIM shortcuts (after granting file access) and **Connect to SMB...** for browsing videos on a NAS or computer share, stacked per-file options, a pinned Compress button, and an Open button on finished videos. Hidden files and folders are shown in both local and SMB browsers. Content stays clear of the status and navigation bars.
+- Queue files with the native file picker, drag and drop, or by passing them on the command line. On Android, connect to SMB with a server name (`host` or `host:port`), optional share, username, password, and domain (leave share blank to list shares, username blank for guest). By default SMB videos are downloaded into app storage before compression and an SMB output folder is uploaded to after compression; turn on **Settings → Output → Process SMB directly (no download/upload)** to stream SMB inputs through a loopback bridge and write compressed outputs directly to the share without local copies. Direct SMB mode also turns on automatically when free storage is too low; when no output folder is selected, direct SMB inputs are written back next to the source (`<name>-compressed.<ext>`). Direct writes still reject existing remote files.
+- Per-file status, progress, source codec/bitrate/resolution, encoder, output path, and optional size and downscale overrides; source info is probed as soon as files are queued; reorder or remove files and cancel a running batch.
+- One maximum-size control with a %/KB/MB/GB/Mbps unit toggle. Settings apply to every queued file unless a file overrides its size or downscale; bitrate mode estimates each file's limit from its duration and audio.
+- Codec, encoder, downscale, output folder, and force live under Settings (video options are collapsed to keep the size control prominent). Settings are remembered between desktop launches.
 - Frame preview per queued file: scrub to a position and see the source frame rendered in a matching landscape or portrait box, with throttled background extraction.
-- Trim range per queued file (its own **Trim** button, preview only): seek with a frame preview, set the start and end from the current position, and constrain the preview position and sample encode to that section without changing the compression job.
-- Encode a sample of 1–30 seconds (default 3) with the current codec, encoder, downscale, and target settings; the sample clip opens in your default player (for example VLC).
+- Trim range per queued file (its own **Trim** button): seek with a frame preview, set the start and end, and encode only that section. Sample clips also use the trimmed range.
+- Encode a sample of 1–30 seconds (default 10) with the current codec, encoder, downscale, and target settings; the sample clip opens in your default player (for example VLC).
 - `--size` sets the initial maximum size (bytes or a percentage) and `--start` begins immediately with the other initial settings.
 - Uses the same compression pipeline as the CLI, so size limits and safety guarantees are identical.
 
@@ -198,7 +202,7 @@ A percentage like `50%` is applied to each input file's own size, so batch runs 
 - It does **not** try every possible setting.
 - If no candidate fits, it fails instead of writing an oversized file.
 - Very aggressive limits (like 25 MB for a long 1080p video) can cause visible quality loss. `fp` warns you and lets you continue.
-- The quality shown by `--dry-run` is only the starting guess; the measured encodes may choose a different one. Software uses CRF; hardware encoders use their native quality control (CQ, ICQ, QP, or `q:v`).
+- The quality shown by `--dry-run` comes from the simulated quality search with estimated sizes; the measured encodes may choose a different one. Software uses CRF; hardware encoders use their native quality control (CQ, ICQ, QP, or `q:v`).
 
 ## Limitations
 

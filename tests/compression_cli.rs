@@ -588,7 +588,9 @@ fn dry_run_shows_initial_plan_without_running_or_modifying_destination() {
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(stdout.contains("Dry run:"));
     assert!(stdout.contains("Initial candidate: CRF"));
+    assert!(stdout.contains("Estimated quality search selection: CRF"));
     assert!(stdout.contains("no encoding or output file will be created"));
+    assert!(stdout.contains("estimated fit"));
     assert!(stdout.contains("-crf"));
     assert_eq!(fs::read(&output).unwrap(), b"existing destination");
 }

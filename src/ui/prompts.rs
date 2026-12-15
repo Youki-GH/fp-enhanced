@@ -3,22 +3,31 @@ use anyhow::Result;
 use dialoguer::{Input, Select};
 use std::path::{Path, PathBuf};
 
+pub const SIZE_PRESETS: &[(&str, &str)] = &[
+    ("50%", "50%"),
+    ("10 MB", "10mb"),
+    ("25 MB", "25mb"),
+    ("50 MB", "50mb"),
+    ("100 MB", "100mb"),
+];
+
 pub fn choose_size() -> Result<SizeTarget> {
-    let presets = ["50%", "10 MB", "25 MB", "50 MB", "100 MB", "Custom"];
+    let mut labels: Vec<&str> = SIZE_PRESETS.iter().map(|(label, _)| *label).collect();
+    labels.push("Custom");
     let choice = Select::new()
         .with_prompt("Maximum file size?")
-        .items(&presets)
+        .items(&labels)
         .default(0)
         .interact()?;
-    let size = if choice == presets.len() - 1 {
-        Input::<String>::new()
+    if choice == SIZE_PRESETS.len() {
+        let size = Input::<String>::new()
             .with_prompt("Enter a maximum size (for example 8mb, 25mb, 1gb, or 50%)")
             .validate_with(|input: &String| validate_custom_size(input))
-            .interact_text()?
+            .interact_text()?;
+        parse_custom_size(&size)
     } else {
-        presets[choice].to_string()
-    };
-    parse_custom_size(&size)
+        parse_custom_size(SIZE_PRESETS[choice].1)
+    }
 }
 
 pub fn choose_output_path(default_path: &Path, allow_existing: bool) -> Result<PathBuf> {
@@ -126,7 +135,15 @@ pub fn aggressive_target_choice(plan: &Plan, width: u32, height: u32) -> Result<
     }
 }
 pub fn human_size(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 pub fn duration(seconds: f64) -> String {
     format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
@@ -183,5 +200,14 @@ mod tests {
     fn confirmation_no_choice_does_not_start() {
         assert!(confirm_choice(0));
         assert!(!confirm_choice(1));
+    }
+
+    #[test]
+    fn human_sizes_use_readable_units() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(89_314), "89 KB");
+        assert_eq!(human_size(12_000_000), "12.0 MB");
+        assert_eq!(human_size(1_500_000_000), "1.50 GB");
     }
 }

@@ -21,6 +21,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 dialoguer = "0.11"
 indicatif = "0.17"
 serde = { version = "1", features = ["derive"] }
@@ -32,10 +33,12 @@ thiserror = "2"
 libc = "0.2"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11", "accesskit"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11", "accesskit", "persistence"] }
 rfd = "0.18"
 
-[target.'cfg(target_os = "android")'.dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
-winit = "0.30"
-jni = "0.21"
+ [target.'cfg(target_os = "android")'.dependencies]
+ eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+ winit = "0.30"
+ jni = "0.21"
+ smb2 = "0.44"
+ tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
