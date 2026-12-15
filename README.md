@@ -14,6 +14,27 @@ fp compress video.mp4 --size 25mb
 
 `fp` tests a few quality settings, measures the real output size of each and keeps the best one that fits under your limit.
 
+## Screenshots
+
+![Desktop GUI with queue and settings](docs/screenshots/desktop.png)
+
+| Android queue | Android settings |
+| --- | --- |
+| <img src="docs/screenshots/android-queue.png" alt="Android queue screen" width="300"> | <img src="docs/screenshots/android-settings.png" alt="Android settings screen" width="300"> |
+
+## What is different from the original repo
+
+This repository is a fork of [SATVIKsynopsis/fp](https://github.com/SATVIKsynopsis/fp). The original bounded quality-search pipeline is still the core; relative to upstream, this fork adds:
+
+| Area | Added in this fork |
+| --- | --- |
+| Native GUI | `fp gui` (egui): batch queue, drag-and-drop, live settings, per-file size and downscale overrides, frame preview, trim, sample clips, progress, and persisted settings. |
+| Android | Touch GUI with the system status bar and inset-safe layout, a local file browser that shows hidden files, hardware-accelerated compression, and an APK build script under `android/`. |
+| SMB | An SMB2/3 client on Android for browsing shares and compressing remote videos. Outputs can upload to an SMB folder, or **Process SMB directly** can stream inputs and write outputs to the share without local copies (also enabled automatically when device storage is low). Remote browsers also show hidden files. |
+| Codecs and encoders | `--codec` (`hevc`, `h264`, `av1`), `--encoder` (`auto` or a specific hardware encoder, with a one-frame probe), and `--downscale` for 16:9-aware resizing. |
+| Batch and CLI | Multiple inputs to `compress`, directory outputs, continued processing after per-file errors, percentage sizes (`50%`), the `-s` alias, and `fp completions`. |
+| Build and tests | Android FFmpeg soname patching, Linux GUI dependencies in the release workflow, and tests for the added behavior. |
+
 ## Example
 
 A real run on a 1080p, 4:57 video (forced to the software encoder for maximum quality per byte):
